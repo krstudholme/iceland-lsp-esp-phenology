@@ -1,3 +1,7 @@
+# Ignore folders
+input_data/
+R/old_scripts/
+
 # History files
 .Rhistory
 .Rapp.history
