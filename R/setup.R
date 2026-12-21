@@ -25,7 +25,15 @@ loadPak(pakgs)
 dir.create(here::here('R'), showWarnings = FALSE)
 dir.create(here::here('output_data/output_csv'), showWarnings = FALSE)
 dir.create(here::here('output_data/output_rds'), showWarnings = FALSE)
-dir.create(here::here('output_data/output_png'), showWarnings = FALSE)
+dir.create(here::here('output_data/output_png/AllBurrowUse_returnLight'), showWarnings = FALSE)
+dir.create(here::here('output_data/output_png/ReturnBurrowUse_incubation'), showWarnings = FALSE)
 dir.create(here::here('output_png/tripID-draft'), showWarnings = FALSE)
 dir.create(here::here('output_data/output_html'), showWarnings = FALSE)
 dir.create(here::here('notes'), showWarnings = FALSE)
+
+
+# Useful objects ----------------------------------------------------------
+
+loc.date <- format(Sys.Date(), "%Y%b%d")
+colonyCoord <- here::here("input_data/metadata/colony.csv")
+

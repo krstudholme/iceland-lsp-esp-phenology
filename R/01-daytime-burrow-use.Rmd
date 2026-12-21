@@ -1,0 +1,347 @@
+---
+title: "Determine burrow use from light intensity data" 
+author: "Katharine R. Studholme"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+knit: (function(inputFile, encoding) {
+  rmarkdown::render(inputFile, encoding = encoding, output_dir = "output_html") })
+output: html_document
+---
+
+
+```{r setup, include=T, echo = T, message = F, warning = F}
+
+# Markdown settings
+require("knitr")
+knitr::opts_chunk$set(echo = T, eval = T, include = F, message = F, warning = F, tidy = T, tidy.opts = list(width.cutoff = 80))
+
+```
+
+```{r analysis_settings, message = F, include = F}
+
+# Load common object and functions
+source(here::here("R/setup.R"))
+
+#pak::pak("SLisovski/GeoLight")  
+#run gitcreds::gitcreds_delete() first if having issues with credentials
+library(GeoLight)
+
+```
+
+# Import the metadata 
+
+Just have LSP metadata available right now
+
+Define start and end dates in date format
+Add one day to deployment date since later in the script when these dates are used, 00:00 will be assumed as time of day (first minute of the day, before the tag was deployed)
+
+``` {r meta, include = T}
+
+meta <- readxl::read_excel(here::here("input_data/metadata/LSP_GLS_Metadata.xlsx"), skip = 1) |>
+  filter(!is.na(track_filename)) |> 
+  mutate(colony = "Vestmannaeyjar",
+         start_date = as.Date(sprintf("%d-%02d-%02d", dep_yr, dep_mo, dep_day)) + days(1),
+         end_date = as.Date(sprintf("%d-%02d-%02d", ret_yr, ret_mo, ret_day)),
+         yr2 = ret_yr > dep_yr + 1,
+         end_date = if_else(yr2 == TRUE, as.Date(paste0(dep_yr, "-09-01")), end_date),
+         start_brStatus = dep_brStatus,
+         end_brStatus = if_else(yr2 == TRUE, "unk - late retrieval", ret_brStatus)) |>
+  dplyr::select(colony, tagMake, tagID, band, start_date, start_brStatus, end_date, end_brStatus, track_filename, ret_tagStatus)
+
+
+# Add colony coords
+meta <- meta |>
+  left_join(read.csv(colonyCoord), by = "colony") 
+
+# missing start_date for one bird - skip for now
+meta <- filter(meta, (!is.na(start_date)))
+
+```
+
+# Loop through tags to estimate burrow use
+
+tagID is the column used to identify each track.
+
+```{r, burrow-loop}
+
+# store path to raw gls files
+gls_path <- here::here("input_data/gls_raw/lsp/", "")
+
+# set up dataframes to receive light-dark switchpoints and burrow use data
+swPtsAll <- data.frame()
+bUseAll <- data.frame()
+
+for(i in 1:nrow(meta)){
+  
+  # Make useful variables
+  id <- meta$tagID[i]
+  band <- meta$band[i]
+  #sex <- meta$sex[i]
+  bUse_endStatus <- meta$end_brStatus[i]
+  start <- meta$start_date[i]
+  end <- meta$end_date[i]
+  
+  # Read data
+  raw <- GeoLight::luxTrans(paste0(gls_path, meta$track_filename[i]))
+  
+  # Crop data to deployment period
+  raw <- raw |>
+    filter(datetime > start) |>
+    filter(datetime < end)
+  
+  # Remove noise in light data during night - does this mess anything up?
+  # Baseline parameter not included to allow default (most common value below the mean)
+  raw$lightClean <- GeoLight::lightFilter(raw$light, iter = 3)
+  
+  # Mark start and end of each dark period
+  # Simplify by making all light values below Seatrack Migrate threshold (11) equal to 0
+  raw <- raw |>
+        mutate(light0 = ifelse(lightClean < 11, 0, lightClean),
+               status = ifelse(light0 == 0 & lag(light0) > 0, "startDark",
+                             ifelse(light0 > 0 & lag(light0) == 0, "endDark", NA)))
+  
+  # Keep only the switchpoints (light->dark, dark->light), calculate the durations
+  # Would normally remove any dark period less than the shortest night expected in the breeding range (4.5h in Canada), but for Iceland there is a period of no night (no astronomical twilight).
+  # We still opt to keep dark periods >1h simply to reduce noise (short dark periods, esp. during winter).
+  # This is safe as we will require longer than 1hr to identify burrow use anyway (next steps).
+  swPts <- raw |>
+    filter(!is.na(raw$status)) |>
+    mutate(burrow_hrs = difftime(lead(datetime), datetime, units = "hours")) |>
+    # Keep only the start datetimes of dark periods and their durations
+    filter(status == "startDark") |>
+    filter(burrow_hrs > 1)
+  
+  # Visualize the full deployment
+  print(ggplot(swPts, aes(x = datetime, y = burrow_hrs)) +
+          geom_line(color = "grey", lwd = 1) +
+          geom_point(size = 5) +
+          xlab("Datetime (UTC)") +
+          ylab("Continuous Dark Duration (hrs)") +
+          ggtitle(id) +
+          theme(axis.title = element_text(size = 35),
+                axis.text = element_text(size = 35),
+                title = element_text(size = 40)))
+
+  dev.copy(png, here::here(paste0("output_data/output_png/AllBurrowUse_returnLight/", id, "_allDays.png")), height = 2000, width = 2000)
+  dev.off()
+  
+  # How long to we want a dark period to be in order to consider it burrow use? This is a bit trickier for Icelandic birds since there are periods constant daylight, so we could potentially pick up on short burrow visits that occur at 'night' but where night is really just dusky! But, that said, our first goal here is to see when birds start spending an extended time in their burrows. So, I think it makes sense to use the same rules as for Canadian birds - keep only 24hrs or more of darkness.
+  # Birds tracks return ~14 April on average when there is still 4.5h of nautical twilight.
+  # Expected dark duration = 24 * days in burrow + 1 night length (anywhere from 0 to 4.5h)
+  # Since added night length will always be less than half a day, we can take the 'floor' of dark duration/24 to get number of days.
+  
+  bUse <- swPts |> 
+  filter(burrow_hrs >= 24) |>
+    mutate(datetime_start =  datetime,
+         datetime_end = datetime_start + burrow_hrs,
+         burrow_hrs = as.numeric(burrow_hrs),
+         burrow_days = floor(burrow_hrs/24),
+         out_days = round(as.numeric(difftime(lead(datetime_start), datetime_end, units = "days")))) |>
+  select(datetime_start, datetime_end, burrow_hrs, burrow_days, out_days)
+  
+  
+  # Plot light data from start of burrow use to end of data OR 1 September
+  # Plot raw light data, not lightClean or light0
+  # No plot will be made if there is no retrieval burrow use (any burrow use before Jan of the next year will be omitted)
+  
+  if(any(year(bUse$datetime_start)>year(start))){
+
+    startPlot <- bUse$datetime_start[which(year(bUse$datetime_start) > year(start))][1]
+    # Allow for missing end date, add a week from last dark period
+    endPlot <- ifelse(is.na(meta$end_date[i]), as.Date(max(bUse$datetime_end))+7, 
+                      ifelse(meta$end_date[i] > as.Date(paste0(year(meta$end_date[i])+1, "-09-01")), as.Date(paste0(year(meta$end_date[i])+1, "-09-01")), meta$end_date[i]))
+    endPlot <- as.Date(endPlot, origin='1970-01-01')
+
+    print(ggplot(data = raw, aes(datetime, light)) +
+      geom_area(fill="blanchedalmond") +
+      geom_line(lwd = .2) +
+      scale_y_continuous(trans='log10') +
+      scale_x_datetime(limits = c(startPlot-hours(24), endPlot+hours(24))) +
+      ggtitle(id) +
+      theme(axis.title = element_text(size = 35),
+            axis.text = element_text(size = 35),
+            title = element_text(size = 40)))
+
+    dev.copy(png, here::here(paste0("output_data/output_png/AllBurrowUse_returnLight/", id, "_retLight.png")), height = 1500, width = 2000)
+    dev.off()
+
+  }
+  
+  # Also plot pattern of burrow use at deployment
+  # Interested in when incubation stops and chick-rearing begins.
+  # This could be as straight-forward as selecting the last burrow use during the deployment year but if there is breeding failure and the birds make some odd later burrow visit we don't want to capture that by mistake
+  # Plot raw light data, not lightClean or light0
+  # No plot will be made if there is no deployment burrow use (any burrow use after the deployment year will be omitted)
+
+  # Add results to master dataframes
+  
+  swPts <- swPts |>
+    mutate(tagID = id,
+           band = band,
+           month = month(datetime),
+           doy = yday(datetime)) |>
+    select(tagID, band,
+           datetime, month, doy,
+           light, lightClean, light0, burrow_hrs)
+  
+  swPtsAll <- rbind(swPtsAll, swPts)
+  
+  bUse <- bUse |>
+    mutate(tagID = id,
+           band = band,
+           month = month(datetime_start),
+           doy = yday(datetime_start)) |>
+    select(tagID, band,
+           datetime_start, month, doy, datetime_end, 
+           burrow_hrs, burrow_days, out_days)
+  
+  bUseAll <- rbind(bUseAll, bUse)
+  
+}
+
+# Save
+saveRDS(swPtsAll, here::here(paste0("output_data/output_rds/lightToDark_switchpoints.rds")))
+saveRDS(bUseAll, here::here(paste0("output_data/output_rds/burrowUse.rds")))
+
+# remove burrow use in the year of deployment
+bUseReturn <- bUseAll |>
+  left_join(dplyr::select(meta, tagID, start_date, end_date), by = "tagID") |>
+  filter(year(datetime_start) > year(start_date))
+
+# Save burrow use that occurred in retrieval year
+saveRDS(bUseReturn, here::here(paste0("output_data/output_rds/burrowUse_returnOnly.rds")))
+
+```
+
+#ORIGINAL ICELAND PROCEDURE:
+Summarize first day in burrow
+
+```{r firstUse}
+
+bUseReturn <- readRDS(here::here(paste0("output_data/output_rds/burrowUse_returnOnly.rds")))
+
+# Initiate table to add phenology values
+# Identify the first burrow use of the retrieval year
+phen <- bUseReturn |>
+  group_by(tagID) |>
+  dplyr::summarize(doy = doy[1]) |>
+  dplyr::left_join(dplyr::select(meta, tagID, start_date), by = "tagID") |>
+  dplyr::mutate(originDOY = as.Date(paste0(year(start_date)+1, "-01-01"), tz = "UTC") - days(1),
+                date = as.Date(doy, origin = originDOY)) |>
+  dplyr::select(-c(start_date, originDOY)) |>
+  rename(firstUse_doy = doy, firstUse_date = date)
+
+```
+
+# Start of incubation (Chillibeck procedure)
+
+Big questions:
+How to determine start of incubation?
+How does estimated start of incubation relate to lay date for males? females?
+
+General:
+Review code and plots - any obvious errors?
+Prior to June 10, what's longest gap for male vs female?
+Best 'rules' for defining incubation vs pre-laying burrow visit?
+Any evidence in the literature for males taking the first shift?
+
+From Birds of the World:
+
+Activity at burrows occurs up to 9 weeks before laying
+Pairs occasionally occupy the burrow during 3-4 weeks before lay date; single individual known to visit burrow in the day 1-7 weeks before lay date "sometimes more than once"
+Copulation thought to occur in burrow (Mauk 1995)
+Female enters night of, or night before, laying
+Female "may" do a pre-laying exodus - how long do we expect this to be?
+Incubation Great Island 43.3 +/- 0.5 days (RGB), Kent 42.6 +/- 4.5 days (RAM)
+Male does most or all excavation and nest building (Gross 1935)
+Male takes longer incubation bouts than female: Kent mean 1.9 vs 3.4 days, males putting in 56% of incubation effort (Mauk 2011)
+Incubation bouts for Great Is 2.5 +/- 0.2, max 6 (RGB)
+Eggs 'often' unattended for varying periods, especially early in incubation (Wilbur 1965) 
+Brooding of chick occurs after hatch for 2-12 days (mean= 6 days)
+
+Check April Hedd's sooty shearwater paper for petrel burrow use and pre-laying exodus references!
+
+
+*For now*, we define incubation as 2 days or more in burrow followed by another 2 days or more in burrow that occurs not more than 7 days after the first 2+ day period of burrow use. Since many birds are retrieved soon after incubation starts, we also define start of incubation if there is no 'next' 2 days or more in burrow (allow for end of dataset). 
+
+```{r, inc-def}
+
+bUseInc <- bUseReturn |>
+  group_by(tagID) |>
+  mutate(bUse_type_lead = ifelse(burrow_days >= 2 & (out_days <= 7 | is.na(out_days)) & (lead(burrow_days) >= 2 | is.na(out_days)), "inc", NA),
+         bUse_type_lag = ifelse(burrow_days >= 2 & lag(out_days) <= 7 & lag(burrow_days) >= 2, "inc", NA),
+         bUse_type = ifelse(is.na(bUse_type_lead) & is.na(bUse_type_lag), "non-inc", "inc"),
+         # allow single day of burrow use to count as incubation if sandwiched between two identified incubation bouts by above criteria
+         bUse_type_btw = ifelse(burrow_days == 1 & lead(bUse_type) == "inc" & lag(bUse_type) == "inc" & out_days <= 7 & lag(out_days) <= 7 , "inc", NA),
+         bUse_type = ifelse(!is.na(bUse_type_btw), bUse_type_btw, bUse_type),
+         # remove incubation classification if only one event exists and it occurs >7d before the end of the dataset 
+         nInc = length(bUse_type[bUse_type == "inc"]),
+         bUse_type = ifelse(nInc == 1 & is.na(out_days) & as.numeric(end_date - as.Date(datetime_end)) > 7, "non-inc", bUse_type),
+         bUse_type_starts = ifelse(bUse_type == "inc" & lag(bUse_type) == "non-inc", "start-inc", bUse_type)) |>
+  ungroup() |>
+  select(-c(bUse_type_lead, bUse_type_lag, bUse_type_btw, nInc))
+
+# New - 7d gaps, but 6d may actually be better. 7 is rare enough that maybe we just fix these manually?
+# Add 1d burrow use at start of incubation series if within 6 days?
+# Add all (1d) burrow use at end of incubation series?
+
+#Save incubation annotated burrow use record
+saveRDS(bUseInc, here::here(paste0("output_data/output_rds/burrowUse_incubation_annotation.rds")))
+
+```
+
+```{r burrow-vis}
+
+# Add incubation status column to swPts datasets to use for point color
+swPtsAll <- swPtsAll |>
+  mutate(datetime_start = datetime) |>
+  left_join(select(bUseInc, tagID, datetime_start, bUse_type, bUse_type_starts), by = c("tagID", "datetime_start")) |>
+  mutate(bUse_type_starts = as.factor(ifelse(is.na(bUse_type_starts), "non-inc", bUse_type_starts))) |>
+  select(-datetime_start)
+  
+# Make color palette
+myColors <- c("orange", "black", "yellow")
+names(myColors) <- levels(swPtsAll$bUse_type_starts)
+colScale <- scale_colour_manual(name = "Status Estimate", values = myColors)
+
+# Plot all data from pre-breeding through breeding period for all birds
+# Match axes for easy comparison between birds
+
+for(i in unique(swPtsAll$tagID)){
+  
+  dat <- swPtsAll[which(swPtsAll$tagID == i),]
+  #sex <-  dat$sex[1]
+  bUse_endStatus <- dat$bUse_endStatus[1]
+  #try(startInc <- min(filter(dat, bUse_type_starts == "start-inc")$datetime))
+  
+  # Prep variables to make all plots span from March 01 to October 15
+  startPlot <- as.POSIXct(paste0(year(dat$datetime[1]) + 1, "-03-01 00:00"), tz = "UTC")
+  endPlot <- as.POSIXct(paste0(year(dat$datetime[1]) + 1, "-10-15 00:00"), tz = "UTC")
+  
+  # Make plots for birds with data after 01 March
+  if(any(dat$datetime > startPlot)){
+   
+    print(ggplot(dat, aes(x = datetime, y = burrow_hrs, color = bUse_type_starts)) +
+            geom_line(color = "grey", lwd = 1) +
+            geom_point(size = 7) +
+            colScale +
+            scale_x_datetime(limits = c(startPlot, endPlot), date_breaks = "1 month", date_labels = "%b") +
+            scale_y_continuous(limits = c(0, 178), breaks = c(24, 48, 72, 96, 120, 144, 168)) +
+            geom_hline(yintercept = 48, linetype = "dashed", lwd = 1, color = "red") +
+            xlab("Datetime (UTC)") +
+            ylab("Continuous Dark Duration (hrs)") +
+            ggtitle(paste0(i, "; status=", bUse_endStatus)) +
+            theme(axis.title = element_text(size = 35),
+                  axis.text = element_text(size = 35),
+                  legend.text = element_text(size = 35),
+                  title = element_text(size = 40)))
+
+  dev.copy(png, here::here(paste0("output_data/output_png/ReturnBurrowUse_incubation/", id, "_swPt_inc.png")), height = 2000, width = 2000)
+  dev.off()
+  
+  }
+    
+}
+
+```
+
+Inspect to see what doesn't work well with our criteria and if we want to make modifications
