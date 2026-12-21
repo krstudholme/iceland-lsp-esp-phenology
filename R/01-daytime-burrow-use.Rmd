@@ -210,9 +210,11 @@ bUseReturn <- bUseAll |>
 # Save burrow use that occurred in retrieval year
 saveRDS(bUseReturn, here::here(paste0("output_data/output_rds/burrowUse_returnOnly.rds")))
 
+# Save switchpoints for future plotting steps
+saveRDS(swPtsAll, here::here(paste0("output_data/output_rds/switchpoints_all.rds")))
+
 ```
 
-#ORIGINAL ICELAND PROCEDURE:
 Summarize first day in burrow
 
 ```{r firstUse}
@@ -284,8 +286,19 @@ bUseInc <- bUseReturn |>
 # Add 1d burrow use at start of incubation series if within 6 days?
 # Add all (1d) burrow use at end of incubation series?
 
-#Save incubation annotated burrow use record
+# Save incubation annotated burrow use record
 saveRDS(bUseInc, here::here(paste0("output_data/output_rds/burrowUse_incubation_annotation.rds")))
+
+# Add draft estimates to phen
+start_inc <- bUseInc |>
+  filter(bUse_type_starts == "start-inc") |>
+  mutate(incStart_date = as.Date(datetime_start)) |>
+  select(tagID, incStart_date)
+
+phen <- left_join(phen, start_inc, by = "tagID")
+
+# Save phenology estimates
+write.csv(phen, here::here(paste0("output_data/output_csv/phenology_est_", loc.date, ".csv")), row.names = F)
 
 ```
 
@@ -335,12 +348,15 @@ for(i in unique(swPtsAll$tagID)){
                   legend.text = element_text(size = 35),
                   title = element_text(size = 40)))
 
-  dev.copy(png, here::here(paste0("output_data/output_png/ReturnBurrowUse_incubation/", id, "_swPt_inc.png")), height = 2000, width = 2000)
+  dev.copy(png, here::here(paste0("output_data/output_png/ReturnBurrowUse_incubation/", i, "_swPt_inc.png")), height = 2000, width = 2000)
   dev.off()
   
   }
+  
+  print(i)
     
 }
+
 
 ```
 
