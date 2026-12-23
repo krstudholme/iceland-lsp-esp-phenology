@@ -305,10 +305,14 @@ write.csv(phen, here::here(paste0("output_data/output_csv/phenology_est_", loc.d
 
 # Add incubation status column to swPts datasets to use for point color
 swPtsAll <- swPtsAll |>
-  mutate(datetime_start = datetime) |>
+  mutate(datetime_start = datetime,
+         burrow_hrs = as.numeric(burrow_hrs, units = "hours")) |>
   left_join(select(bUseInc, tagID, datetime_start, bUse_type, bUse_type_starts), by = c("tagID", "datetime_start")) |>
   mutate(bUse_type_starts = as.factor(ifelse(is.na(bUse_type_starts), "non-inc", bUse_type_starts))) |>
   select(-datetime_start)
+
+# Get maximum burrow duration to use when making y axis limit, buffer by 12h
+ymax <- max(swPtsAll$burrow_hrs, na.rm = TRUE) + 12
   
 # Make color palette
 myColors <- c("orange", "black", "yellow")
@@ -325,9 +329,9 @@ for(i in unique(swPtsAll$tagID)){
   status <- meta$end_brStatus[meta$tagID == i]
   #try(startInc <- min(filter(dat, bUse_type_starts == "start-inc")$datetime))
   
-  # Prep variables to make all plots span from March 01 to October 15
+  # Prep variables to make all plots span from March 01 to September 1 (Oct 15 for Canadian birds)
   startPlot <- as.POSIXct(paste0(year(dat$datetime[1]) + 1, "-03-01 00:00"), tz = "UTC")
-  endPlot <- as.POSIXct(paste0(year(dat$datetime[1]) + 1, "-10-15 00:00"), tz = "UTC")
+  endPlot <- as.POSIXct(paste0(year(dat$datetime[1]) + 1, "-09-01 00:00"), tz = "UTC")
   
   # Make plots for birds with data after 01 March
   if(any(dat$datetime > startPlot)){
@@ -337,7 +341,7 @@ for(i in unique(swPtsAll$tagID)){
             geom_point(size = 7) +
             colScale +
             scale_x_datetime(limits = c(startPlot, endPlot), date_breaks = "1 month", date_labels = "%b") +
-            scale_y_continuous(limits = c(0, 178), breaks = c(24, 48, 72, 96, 120, 144, 168)) +
+            scale_y_continuous(limits = c(0, ymax), breaks = seq(24, ymax, by = 24)) +
             geom_hline(yintercept = 48, linetype = "dashed", lwd = 1, color = "red") +
             xlab("Datetime (UTC)") +
             ylab("Continuous Dark Duration (hrs)") +
@@ -360,3 +364,47 @@ for(i in unique(swPtsAll$tagID)){
 ```
 
 Inspect to see what doesn't work well with our criteria and if we want to make modifications
+
+# Load revised dataset based on manual review, summarize
+
+```{r}
+
+phen <- readxl::read_excel(here::here(paste0("output_data/output_csv/phenology_est_2026Dec23_KS.xlsx")), na = c("", "NA"), skip = 1)
+
+ref_start <- as.Date("2001-01-01")
+
+plot_dat <- rbind(
+  data.frame(event = "First burrow use",
+             date = ref_start + phen$firstUse_doy - 1),
+  data.frame(event = "Incubation start",
+             date = ref_start + phen$incStart_doy - 1)
+)
+plot_dat <- na.omit(plot_dat)
+plot_dat$event <- factor(plot_dat$event,
+                         levels = c("First burrow use", "Incubation start"))
+
+week_breaks <- seq(min(plot_dat$date), max(plot_dat$date) + 7, by = "1 week")
+
+ggplot(plot_dat, aes(x = date, fill = event)) +
+  geom_histogram(breaks = as.numeric(week_breaks), closed = "left",
+                 color = "white", show.legend = FALSE) +
+  facet_wrap(~ event, ncol = 1) +
+  scale_fill_manual(values = c("First burrow use" = "#F58518",
+                               "Incubation start" = "#4C78A8")) +
+  scale_x_date(breaks = week_breaks, date_labels = "%b %d") +
+  scale_y_continuous(breaks = function(x) unique(floor(pretty(x))),
+                     expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "Date", y = "Number of birds") +
+  theme_minimal(base_size = 14) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major.x = element_blank(),
+        axis.ticks.x = element_line(color = "grey30"),
+        axis.ticks.length.x = unit(4, "pt"),
+        axis.text.x = element_text(angle = 45, hjust = 1),
+        strip.background = element_rect(fill = "grey85", color = NA),
+        strip.text = element_text(face = "bold"),
+        panel.border = element_rect(fill = NA, color = "grey85"))
+
+```
+
+
