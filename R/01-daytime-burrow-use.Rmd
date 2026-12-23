@@ -42,7 +42,7 @@ meta <- readxl::read_excel(here::here("input_data/metadata/LSP_GLS_Metadata.xlsx
          start_date = as.Date(sprintf("%d-%02d-%02d", dep_yr, dep_mo, dep_day)) + days(1),
          end_date = as.Date(sprintf("%d-%02d-%02d", ret_yr, ret_mo, ret_day)),
          yr2 = ret_yr > dep_yr + 1,
-         end_date = if_else(yr2 == TRUE, as.Date(paste0(dep_yr, "-09-01")), end_date),
+         end_date = if_else(yr2 == TRUE, as.Date(paste0(dep_yr + 1, "-09-01")), end_date),
          start_brStatus = dep_brStatus,
          end_brStatus = if_else(yr2 == TRUE, "unk - late retrieval", ret_brStatus)) |>
   dplyr::select(colony, tagMake, tagID, band, start_date, start_brStatus, end_date, end_brStatus, track_filename, ret_tagStatus)
@@ -51,9 +51,6 @@ meta <- readxl::read_excel(here::here("input_data/metadata/LSP_GLS_Metadata.xlsx
 # Add colony coords
 meta <- meta |>
   left_join(read.csv(colonyCoord), by = "colony") 
-
-# missing start_date for one bird - skip for now
-meta <- filter(meta, (!is.na(start_date)))
 
 ```
 
@@ -76,7 +73,7 @@ for(i in 1:nrow(meta)){
   id <- meta$tagID[i]
   band <- meta$band[i]
   #sex <- meta$sex[i]
-  bUse_endStatus <- meta$end_brStatus[i]
+  status <- meta$end_brStatus[i]
   start <- meta$start_date[i]
   end <- meta$end_date[i]
   
@@ -116,7 +113,7 @@ for(i in 1:nrow(meta)){
           geom_point(size = 5) +
           xlab("Datetime (UTC)") +
           ylab("Continuous Dark Duration (hrs)") +
-          ggtitle(id) +
+          ggtitle(paste0(id, ", sex = , ret_brStatus = ", status)) +
           theme(axis.title = element_text(size = 35),
                 axis.text = element_text(size = 35),
                 title = element_text(size = 40)))
@@ -156,7 +153,7 @@ for(i in 1:nrow(meta)){
       geom_line(lwd = .2) +
       scale_y_continuous(trans='log10') +
       scale_x_datetime(limits = c(startPlot-hours(24), endPlot+hours(24))) +
-      ggtitle(id) +
+      ggtitle(paste0(id, ", sex = , ret_brStatus = ", status)) +
       theme(axis.title = element_text(size = 35),
             axis.text = element_text(size = 35),
             title = element_text(size = 40)))
@@ -199,7 +196,7 @@ for(i in 1:nrow(meta)){
 }
 
 # Save
-saveRDS(swPtsAll, here::here(paste0("output_data/output_rds/lightToDark_switchpoints.rds")))
+saveRDS(swPtsAll, here::here(paste0("output_data/output_rds/switchpoints.rds")))
 saveRDS(bUseAll, here::here(paste0("output_data/output_rds/burrowUse.rds")))
 
 # remove burrow use in the year of deployment
@@ -210,19 +207,19 @@ bUseReturn <- bUseAll |>
 # Save burrow use that occurred in retrieval year
 saveRDS(bUseReturn, here::here(paste0("output_data/output_rds/burrowUse_returnOnly.rds")))
 
-# Save switchpoints for future plotting steps
-saveRDS(swPtsAll, here::here(paste0("output_data/output_rds/switchpoints_all.rds")))
-
 ```
 
-Summarize first day in burrow
+Reload key datasets if needed.
+Summarize first day in burrow.
 
 ```{r firstUse}
 
 bUseReturn <- readRDS(here::here(paste0("output_data/output_rds/burrowUse_returnOnly.rds")))
+swPtsAll <- readRDS(here::here(paste0("output_data/output_rds/switchpoints.rds")))
 
 # Initiate table to add phenology values
 # Identify the first burrow use of the retrieval year
+# Convert DOY to date with unique origin for each year
 phen <- bUseReturn |>
   group_by(tagID) |>
   dplyr::summarize(doy = doy[1]) |>
@@ -278,7 +275,8 @@ bUseInc <- bUseReturn |>
          # remove incubation classification if only one event exists and it occurs >7d before the end of the dataset 
          nInc = length(bUse_type[bUse_type == "inc"]),
          bUse_type = ifelse(nInc == 1 & is.na(out_days) & as.numeric(end_date - as.Date(datetime_end)) > 7, "non-inc", bUse_type),
-         bUse_type_starts = ifelse(bUse_type == "inc" & lag(bUse_type) == "non-inc", "start-inc", bUse_type)) |>
+         bUse_type_starts = ifelse(bUse_type == "inc" & lag(bUse_type, default = "non-inc") == "non-inc",
+                          "start-inc", bUse_type)) |>
   ungroup() |>
   select(-c(bUse_type_lead, bUse_type_lag, bUse_type_btw, nInc))
 
@@ -292,8 +290,9 @@ saveRDS(bUseInc, here::here(paste0("output_data/output_rds/burrowUse_incubation_
 # Add draft estimates to phen
 start_inc <- bUseInc |>
   filter(bUse_type_starts == "start-inc") |>
-  mutate(incStart_date = as.Date(datetime_start)) |>
-  select(tagID, incStart_date)
+  mutate(incStart_doy = doy,
+         incStart_date = as.Date(datetime_start)) |>
+  select(tagID, incStart_doy, incStart_date)
 
 phen <- left_join(phen, start_inc, by = "tagID")
 
@@ -322,8 +321,8 @@ colScale <- scale_colour_manual(name = "Status Estimate", values = myColors)
 for(i in unique(swPtsAll$tagID)){
   
   dat <- swPtsAll[which(swPtsAll$tagID == i),]
-  #sex <-  dat$sex[1]
-  bUse_endStatus <- dat$bUse_endStatus[1]
+  #sex <-  meta$sex[meta$tagID == i]
+  status <- meta$end_brStatus[meta$tagID == i]
   #try(startInc <- min(filter(dat, bUse_type_starts == "start-inc")$datetime))
   
   # Prep variables to make all plots span from March 01 to October 15
@@ -342,7 +341,7 @@ for(i in unique(swPtsAll$tagID)){
             geom_hline(yintercept = 48, linetype = "dashed", lwd = 1, color = "red") +
             xlab("Datetime (UTC)") +
             ylab("Continuous Dark Duration (hrs)") +
-            ggtitle(paste0(i, "; status=", bUse_endStatus)) +
+            ggtitle(paste0(i, ", sex = , ret_brStatus = ", status)) +
             theme(axis.title = element_text(size = 35),
                   axis.text = element_text(size = 35),
                   legend.text = element_text(size = 35),
